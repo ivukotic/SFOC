@@ -45,15 +45,27 @@
  * limits ARE current limits.
  * ------------------------------------------------------------------------- */
 /* Hard ceiling on phase current. The runtime voltage limit can never be set
- * above HARD_MAX_CURRENT_A * MOTOR_PHASE_RESISTANCE. */
-#define HARD_MAX_CURRENT_A      1.5f
+ * above HARD_MAX_CURRENT_A * MOTOR_PHASE_RESISTANCE (2.0 A -> 3.05 V).
+ * This is also the current if the rotor stalls at full output voltage.
+ * DRV8313 is rated 2.5 A peak: keep this at or below 2.0 A. */
+#define HARD_MAX_CURRENT_A      2.0f
 /* Default voltage limit at boot, expressed as a current. */
-#define DEFAULT_CURRENT_LIMIT_A 0.5f
+#define DEFAULT_CURRENT_LIMIT_A 2.0f
+
+/* Default base voltage (phase amplitude) at boot. The driver still starts
+ * disabled; on "e" the voltage ramps from 0 up to this value. */
+#define DEFAULT_VOLTAGE_V       0.4f
 
 /* Default ramp rates (changeable at runtime). */
 #define DEFAULT_VOLTAGE_RAMP_V_S   1.0f    /* volts per second             */
 #define DEFAULT_ACCEL_RAD_S2       20.0f   /* mechanical rad/s per second  */
 #define MAX_SPEED_RAD_S            300.0f  /* mechanical, absolute ceiling */
+
+/* Speed-proportional voltage boost (back-EMF compensation), in volts of phase
+ * amplitude per mechanical rad/s. Applied voltage = v + k * |speed|, still
+ * capped by the voltage limit. Ideally k = the motor's back-EMF constant:
+ * k ~= 60 / (2*pi * KV_rpm_per_V * sqrt(3)). Set at runtime with "k". */
+#define DEFAULT_BEMF_K_V_PER_RAD_S 0.04f   /* tuned: 7 pole pairs, ~140 KV */
 
 /* Rate of the setpoint/ramp/fault-poll loop. */
 #define CONTROL_LOOP_HZ            100

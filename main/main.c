@@ -25,9 +25,11 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "freertos/semphr.h"
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
 #include "driver/usb_serial_jtag.h"
-#else
+#endif
+#if CONFIG_ESP_CONSOLE_UART
 #include "driver/uart.h"
 #endif
 
@@ -76,6 +78,9 @@ typedef struct {
     float spd_target;    /* rad/s mechanical, signed                        */
     float spd_actual;    /* rad/s mechanical, ramped                        */
     float accel;         /* rad/s^2                                         */
+    float k_bemf;        /* V per rad/s, speed-proportional voltage boost   */
+    float v_out;         /* V, total amplitude sent to the PWM (v + boost)  */
+    bool  v_limited;     /* v_out was clipped by the voltage limit          */
     bool  enabled;
     bool  fault;
 } foc_state_t;
@@ -258,6 +263,7 @@ static void motor_disable(void)
     portENTER_CRITICAL(&s_lock);
     s_st.enabled = false;
     s_st.v_actual = 0;
+    s_st.v_out = 0;
     s_st.spd_actual = 0;
     portEXIT_CRITICAL(&s_lock);
 }
@@ -321,7 +327,12 @@ static void control_task(void *arg)
         float vt   = clampf(s_st.v_target, 0.0f, vlim);
         s_st.v_actual   = clampf(ramp_toward(s_st.v_actual, vt, s_st.v_ramp * dt), 0.0f, vlim);
         s_st.spd_actual = ramp_toward(s_st.spd_actual, s_st.spd_target, s_st.accel * dt);
-        float v   = s_st.v_actual;
+        /* Back-EMF compensation: the boost follows the ramped speed, so it
+         * rises smoothly with acceleration. The total stays under the limit. */
+        float v_want = s_st.v_actual + s_st.k_bemf * fabsf(s_st.spd_actual);
+        s_st.v_limited = v_want > vlim;
+        s_st.v_out = s_st.v_limited ? vlim : v_want;
+        float v   = s_st.v_out;
         float spd = s_st.spd_actual;
         float vbus = s_st.vbus;
         portEXIT_CRITICAL(&s_lock);
@@ -351,6 +362,7 @@ static void print_help(void)
         "  l <V>      voltage limit [V] (capped by HARD_MAX_CURRENT_A * R)\n"
         "  r <V/s>    voltage ramp rate\n"
         "  a <rad/s2> acceleration\n"
+        "  k <V/(rad/s)> speed boost: output V = v + k*|speed| (back-EMF comp.)\n"
         "  u <V>      supply (bus) voltage the board is powered with\n"
         "  p          print status\n"
         "  h          this help\n\n");
@@ -367,8 +379,11 @@ static void print_status(void)
     printf("state    : %s%s\n", st.enabled ? "ENABLED" : "disabled", st.fault ? " (FAULT)" : "");
     printf("bus      : %.2f V   R = %.2f ohm   pole pairs = %d\n",
            st.vbus, MOTOR_PHASE_RESISTANCE, MOTOR_POLE_PAIRS);
-    printf("voltage  : target %.3f V, applied %.3f V (~%.3f A), limit %.3f V (hard cap %.3f V)\n",
+    printf("voltage  : target %.3f V, ramped %.3f V (~%.3f A), limit %.3f V (hard cap %.3f V)\n",
            st.v_target, st.v_actual, st.v_actual / MOTOR_PHASE_RESISTANCE, st.v_limit, vcap);
+    printf("boost    : k = %.4f V/(rad/s) -> +%.3f V, output %.3f V%s\n",
+           st.k_bemf, st.k_bemf * fabsf(st.spd_actual), st.v_out,
+           st.v_limited ? "  ** CLIPPED BY VOLTAGE LIMIT **" : "");
     printf("speed    : target %.2f rad/s, applied %.2f rad/s (%.1f rpm)\n",
            st.spd_target, st.spd_actual, st.spd_actual * 60.0f / TWO_PI);
     printf("ramps    : %.3f V/s, %.2f rad/s^2\n", st.v_ramp, st.accel);
@@ -415,6 +430,7 @@ static void handle_line(char *line)
     case 'l': s_st.v_limit = clampf(val, 0.0f, vcap); val = s_st.v_limit; break;
     case 'r': s_st.v_ramp = clampf(val, 0.001f, 100.0f); val = s_st.v_ramp; break;
     case 'a': s_st.accel = clampf(val, 0.01f, 10000.0f); val = s_st.accel; break;
+    case 'k': s_st.k_bemf = clampf(val, 0.0f, 1.0f); val = s_st.k_bemf; break;
     case 'u': s_st.vbus = clampf(val, 8.0f, 35.0f); val = s_st.vbus; break;
     default: cmd = 0; break;
     }
@@ -432,34 +448,37 @@ static void handle_line(char *line)
     }
 }
 
-static void console_init(void)
-{
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
-#else
-    ESP_ERROR_CHECK(uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, 0, 0, NULL, 0));
-#endif
-}
+/* Commands are accepted from every console port that is enabled: UART0
+ * (pins TXD0/RXD0, or a USB-UART bridge) and the C6's native USB
+ * (USB-Serial-JTAG on GPIO12/13). Output already goes to both through the
+ * IDF primary/secondary console. Each port gets its own reader task. */
+#define CON_HAS_UART (CONFIG_ESP_CONSOLE_UART)
+#define CON_HAS_USB  (CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG)
 
-static int console_read(uint8_t *buf, size_t len)
+typedef enum { PORT_UART, PORT_USB } con_port_t;
+
+static SemaphoreHandle_t s_cli_mutex;
+
+static int console_read(con_port_t port, uint8_t *c)
 {
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-    return usb_serial_jtag_read_bytes(buf, len, portMAX_DELAY);
-#else
-    return uart_read_bytes(CONFIG_ESP_CONSOLE_UART_NUM, buf, len, portMAX_DELAY);
+#if CON_HAS_USB
+    if (port == PORT_USB) return usb_serial_jtag_read_bytes(c, 1, portMAX_DELAY);
 #endif
+#if CON_HAS_UART
+    if (port == PORT_UART) return uart_read_bytes(CONFIG_ESP_CONSOLE_UART_NUM, c, 1, portMAX_DELAY);
+#endif
+    return 0;
 }
 
 static void console_task(void *arg)
 {
+    con_port_t port = (con_port_t)(intptr_t)arg;
     char line[64];
     size_t n = 0;
-    print_help();
-    print_status();
     for (;;) {
         uint8_t c;
-        if (console_read(&c, 1) != 1) continue;
+        if (console_read(port, &c) != 1) continue;
+        xSemaphoreTake(s_cli_mutex, portMAX_DELAY);
         if (c == '\r' || c == '\n') {
             if (n > 0) {
                 line[n] = '\0';
@@ -476,7 +495,24 @@ static void console_task(void *arg)
             putchar(c); /* echo */
             fflush(stdout);
         }
+        xSemaphoreGive(s_cli_mutex);
     }
+}
+
+static void console_start(void)
+{
+    s_cli_mutex = xSemaphoreCreateMutex();
+#if CON_HAS_UART
+    ESP_ERROR_CHECK(uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, 0, 0, NULL, 0));
+    xTaskCreate(console_task, "cli_uart", 4096, (void *)(intptr_t)PORT_UART, 5, NULL);
+#endif
+#if CON_HAS_USB
+    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
+    xTaskCreate(console_task, "cli_usb", 4096, (void *)(intptr_t)PORT_USB, 5, NULL);
+#endif
+    print_help();
+    print_status();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -485,18 +521,20 @@ void app_main(void)
     s_st = (foc_state_t) {
         .vbus       = SUPPLY_VOLTAGE_V,
         .v_limit    = DEFAULT_CURRENT_LIMIT_A * MOTOR_PHASE_RESISTANCE,
+        .v_target   = DEFAULT_VOLTAGE_V,
         .v_ramp     = DEFAULT_VOLTAGE_RAMP_V_S,
         .accel      = DEFAULT_ACCEL_RAD_S2,
+        .k_bemf     = DEFAULT_BEMF_K_V_PER_RAD_S,
     };
-    s_st.v_limit = clampf(s_st.v_limit, 0.0f, hard_voltage_cap(s_st.vbus));
+    s_st.v_limit  = clampf(s_st.v_limit, 0.0f, hard_voltage_cap(s_st.vbus));
+    s_st.v_target = clampf(s_st.v_target, 0.0f, s_st.v_limit);
 
     gpio_init();           /* EN low first: driver stays off during setup */
     ESP_ERROR_CHECK(pwm_init());
-    console_init();
 
     ESP_LOGI(TAG, "SimpleFOC Mini open loop ready: PWM %d Hz, %d ticks peak",
              PWM_FREQ_HZ, PWM_PEAK_TICKS);
 
     xTaskCreate(control_task, "foc_ctrl", 4096, NULL, 10, NULL);
-    xTaskCreate(console_task, "foc_cli", 4096, NULL, 5, NULL);
+    console_start();
 }

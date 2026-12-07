@@ -27,5 +27,7 @@
     ],
     "idf.customExtraVars": {
         "IDF_TARGET": "esp32c6"
-    }
+    },
+    "idf.flashType": "UART",
+    "idf.port": "COM16"
 }

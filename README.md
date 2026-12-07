@@ -1,8 +1,8 @@
 # SFOC
 
 Open-loop voltage control of a 3-phase BLDC / gimbal motor through a
-**SimpleFOC Mini v1.0** (TI DRV8313) driven by an **ESP32-C6**, written in
-plain C with ESP-IDF 6.1.
+**SimpleFOC Mini v1.0** (TI DRV8313) driven by an **ESP32-C6-DevKitC-1**
+(ESP32-C6-WROOM-1 module), written in plain C with ESP-IDF 6.1.
 
 There is no position sensor and no current sensing. The firmware drives a rotating
 voltage vector of a set amplitude and speed. The code is built so that the
@@ -53,7 +53,7 @@ error.
 | MCPWM group 0 | One up/down timer, 25 kHz, shared by three operators. Each operator drives one of IN1/IN2/IN3. All three phases are synchronous and center-aligned. Compare values load at the timer valley. |
 | PWM ISR (every PWM period) | Advances a 32-bit electrical angle accumulator, looks up sin(θ), sin(θ−120°) and sin(θ+120°) in a 1024-entry Q15 table, scales them by the amplitude, adds space-vector (min/max) common-mode centering, dithers and writes the comparators. It uses integer math only, because the C6 has no FPU. |
 | Control task (100 Hz) | Applies voltage and speed ramps and limits, converts them to ISR values (amplitude in ticks, angle step per period) and polls nFT. |
-| Console task | Line-based command interface on the IDF console (UART0 by default; USB-Serial-JTAG if the console is set to that in menuconfig). |
+| Console tasks | Line-based command interface. Commands are accepted on both UART0 (TXD0/RXD0) and the C6's native USB (USB-Serial-JTAG). Output goes to both. |
 
 Duty for each phase is `0.5 + (v_phase + v_common) / Vbus`. The command
 voltage `v` is the **peak phase-voltage amplitude**, the same convention as
@@ -65,7 +65,7 @@ The SimpleFOC Mini v1.0 has a 10-pin header. Wire it **by the silkscreen
 labels**. v1.1 changed the order of IN1/IN2/IN3/EN, so pin-position diagrams
 for other versions do not apply.
 
-| SimpleFOC Mini v1.0 | ESP32-C6 | Direction | Notes |
+| SimpleFOC Mini v1.0 | ESP32-C6-DevKitC-1 | Direction | Notes |
 | --- | --- | --- | --- |
 | IN1 | GPIO1  | out | Phase A PWM |
 | IN2 | GPIO2  | out | Phase B PWM |
@@ -83,14 +83,39 @@ Other connections:
   `SUPPLY_VOLTAGE_V` to match.
 * **Motor:** the three motor wires go to the board's motor terminals (A/B/C,
   in any order). Swapping two wires reverses the direction.
-* **ESP32-C6:** powered from its own USB port. Its GND must be tied to the
-  board's GND.
+* **ESP32-C6-DevKitC-1:** powered from either USB-C port. Its GND must be
+  tied to the SimpleFOC Mini's GND.
 
 The defaults avoid the C6 strapping pins (GPIO4, 5, 8, 9, 15), the USB pins
-(12, 13), the UART0 console pins (16, 17) and the flash pins. To change pins,
+(12, 13) and the UART0 console pins (16, 17). To change pins,
 edit [main/foc_config.h](main/foc_config.h). Set an optional pin to `-1` if
 it is not wired. If nSP or nRT is left unconnected, check the board
 schematic: the docs do not say whether those pins are pulled up on board.
+
+## ESP32-C6-DevKitC-1 board
+
+The code targets the ESP32-C6-DevKitC-1 (ESP32-C6-WROOM-1 module, 32 header
+pins, two USB-C ports). Every pin used above is on the headers, labelled by
+GPIO number.
+
+| USB-C port | Connects to | Use |
+| --- | --- | --- |
+| **UART** | UART0 (GPIO16/17) through the on-board USB-UART bridge | Flashing, monitor, commands |
+| **USB** | C6 native USB-Serial-JTAG (GPIO12/13) | Flashing, monitor, commands, JTAG debugging |
+
+Either port works. The firmware takes commands on both and prints to both,
+so plug in whichever you like (`idf.py -p COMx flash monitor`). Either port
+also powers the board. If flashing does not start, hold **BOOT**, press
+**RST**, then release **BOOT**.
+
+Pins left alone on purpose: GPIO8 drives the on-board RGB LED and is a
+strapping pin. GPIO9 is the BOOT button. GPIO12/13 are the USB port.
+GPIO16/17 are the UART port.
+
+Power the board from USB only. Do not connect the SimpleFOC Mini's 3.3 V pin
+(10 mA max) to it. The motor supply (8–35 V) goes only to the SimpleFOC
+Mini's screw terminals. Connect one of the dev board's **G** pins to the
+SimpleFOC Mini's GND.
 
 ## Configuration
 
@@ -101,10 +126,12 @@ All parameters are in [main/foc_config.h](main/foc_config.h):
 | `SUPPLY_VOLTAGE_V` | 12.0 | Bus voltage, used to convert volts to duty |
 | `MOTOR_PHASE_RESISTANCE` | 1.525 | Ω per phase (see note below) |
 | `MOTOR_POLE_PAIRS` | 7 | Converts mechanical speed to electrical speed |
-| `HARD_MAX_CURRENT_A` | 1.5 | Absolute ceiling; the voltage limit can never exceed this × R (2.29 V) |
-| `DEFAULT_CURRENT_LIMIT_A` | 0.5 | Voltage limit at boot = this × R (0.76 V) |
+| `HARD_MAX_CURRENT_A` | 2.0 | Absolute ceiling; the voltage limit can never exceed this × R (3.05 V). Also the stall current. |
+| `DEFAULT_CURRENT_LIMIT_A` | 2.0 | Voltage limit at boot = this × R (3.05 V) |
+| `DEFAULT_VOLTAGE_V` | 0.4 | Base voltage `v` at boot (~0.26 A) |
 | `DEFAULT_VOLTAGE_RAMP_V_S` | 1.0 | Voltage slew rate |
 | `DEFAULT_ACCEL_RAD_S2` | 20 | Speed slew rate |
+| `DEFAULT_BEMF_K_V_PER_RAD_S` | 0.04 | Speed boost `k`: output voltage = v + k·\|speed\| (tuned for this motor) |
 | `MAX_SPEED_RAD_S` | 300 | Absolute speed ceiling |
 | `PWM_FREQ_HZ` | 25000 | PWM frequency |
 
@@ -135,6 +162,7 @@ Then type commands in the monitor, one per line:
 | `l 2.0` | Voltage limit in volts, capped by `HARD_MAX_CURRENT_A × R` |
 | `r 0.5` | Voltage ramp in V/s |
 | `a 50` | Acceleration in rad/s² |
+| `k 0.03` | Speed boost in V per rad/s: output voltage = `v` + k·\|speed\|, capped by the limit |
 | `u 12.1` | Tell the firmware the real bus voltage |
 | `p` | Status: targets, applied values, estimated current, limits, resolution |
 | `h` | Help |
@@ -143,10 +171,8 @@ A typical first run:
 
 ```text
 u 12        # actual supply voltage
-v 0.3       # ~0.2 A at 1.525 ohm/phase
-e           # enable, ramps to 0.3 V
-s 5         # slowly spin up to 5 rad/s
-v 0.5       # ~0.33 A, more torque if it stalls or skips
+e           # enable: ramps to the default v 0.4 V (~0.26 A), k 0.04
+s 20        # spin up (works to ~60 rad/s with these defaults)
 p           # check status
 d           # stop
 ```
@@ -157,8 +183,20 @@ d           # stop
   skipping. Open loop draws full current all the time, even when the motor is
   holding still, so the motor and the DRV8313 heat up. Use the smallest
   voltage that works.
-* At higher speed the back-EMF reduces the real current below V/R, so the
-  speed can stall if the voltage is too low. Raise the voltage or lower
-  the acceleration.
+* **Vibrating instead of turning above some speed** means the motor lost
+  sync. The motor's back-EMF grows with speed and cancels part of the
+  applied voltage, so the current (torque) drops until the rotor can't follow
+  the field. Fix it with the speed boost `k`, not by raising `v`. The boost
+  adds voltage only as speed rises, so the current stays about the same at
+  every speed.
+  1. Set `v` to the lowest value that runs reliably at low speed (e.g. 5 rad/s).
+  2. Go to a speed where it vibrates (e.g. `s 15`) and raise `k` in small
+     steps (`k 0.01`, `k 0.02`, …) until it runs smoothly. Then go higher.
+  3. If you know the motor's KV (rpm/V), a good starting value is
+     k ≈ 60 / (2π · KV · √3) ≈ 5.5 / KV. For example, KV = 200 gives k ≈ 0.028.
+  4. `p` shows the output voltage. If it says **CLIPPED BY VOLTAGE LIMIT**,
+     you've hit the top speed that `l` / `HARD_MAX_CURRENT_A` allows.
+* Too much acceleration also loses sync. Lower `a` if the motor vibrates
+  only while speeding up.
 * If the motor vibrates but does not turn, lower the acceleration, or check
   `MOTOR_POLE_PAIRS` and the wiring of all three phases.
