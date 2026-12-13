@@ -18,14 +18,20 @@
 
 /* ---------------------------------------------------------------------------
  * Hobby ESC output (e.g. ReadyToSky 45A, BLHeli_S). Independent of the
- * SimpleFOC Mini: standard RC PWM from the LEDC peripheral. Throttle 0 %
- * = ESC_PULSE_MIN_US, 100 % = ESC_PULSE_MAX_US. The pin outputs 0 % from
- * boot so the ESC arms. Set PIN_ESC to -1 to remove this feature.
+ * SimpleFOC Mini: digital DShot frames from the RMT peripheral. Throttle
+ * 0 % = DShot 0 (motor stop, keeps the ESC armed), 0 % < t <= 100 % =
+ * DShot 48..2047. The pin sends 0 from boot so the ESC arms. Set PIN_ESC
+ * to -1 to remove this feature.
  * ------------------------------------------------------------------------- */
 #define PIN_ESC        22  /* ESC signal wire (white/yellow)               */
-#define ESC_PWM_FREQ_HZ   50    /* 50 Hz works with every ESC; BLHeli_S takes up to ~490 */
-#define ESC_PULSE_MIN_US  1000  /* 0 % throttle (stop / arm)               */
-#define ESC_PULSE_MAX_US  2000  /* 100 % throttle                          */
+#define ESC_DSHOT_KBPS     300  /* DShot150 / 300 / 600                      */
+#define ESC_DSHOT_FRAME_US 1000 /* frame period: 1000 us = 1 kHz (>= 400 bidir) */
+/* 1 = bidirectional DShot: the ESC replies with eRPM (and, after "edt",
+ * temperature / voltage / status) on the same wire. Needs Bluejay firmware;
+ * stock BLHeli_S does not recognise the inverted signal and will not arm.
+ * 0 = plain DShot, works with BLHeli_S 16.5+. */
+#define ESC_DSHOT_BIDIR      1
+#define ESC_MOTOR_POLE_PAIRS 7  /* ESC motor: rpm = eRPM / pole pairs (14 magnets = 7) */
 
 /* ---------------------------------------------------------------------------
  * Power stage

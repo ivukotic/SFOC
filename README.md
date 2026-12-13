@@ -86,31 +86,134 @@ Other connections:
 * **ESP32-C6-DevKitC-1:** powered from either USB-C port. Its GND must be
   tied to the SimpleFOC Mini's GND.
 
-### Hobby ESC (ReadyToSky 45A or any RC ESC)
+### Hobby ESC (ReadyToSky 45A, BLHeli_S / Bluejay)
 
-A separate output drives a standard hobby ESC with RC PWM (50 Hz, 1000–2000 µs
-pulse) from the LEDC peripheral. It does not depend on the SimpleFOC Mini;
-either one, or both, can be connected.
+A separate output drives a hobby ESC with **bidirectional DShot300**. Every
+1 ms the RMT peripheral sends a 16-bit frame (11-bit throttle, telemetry bit,
+4-bit CRC). The ESC answers each one on the same wire with its eRPM, and,
+once you enable extended telemetry, with temperature, voltage and status. It
+does not depend on the SimpleFOC Mini; either one, or both, can be connected.
 
 | ESC wire | ESP32-C6-DevKitC-1 | Notes |
 | --- | --- | --- |
-| Signal (white/yellow) | GPIO22 | 3.3 V logic is fine for BLHeli_S ESCs |
-| Ground (black/brown) | G | **Required.** Common ground |
-| +5 V BEC (red, if present) | do not connect | Leave it unconnected; the dev board is powered from USB |
+| Signal (white/yellow) | GPIO22 | 3.3 V logic is fine for DShot. The firmware enables the internal pull-up |
+| Ground (black/brown) | G | **Required.** Common ground: DShot is useless without it |
+
+This ESC has no BEC, so its servo lead carries only signal and ground, and
+the dev board is powered from USB as usual.
 
 The battery goes to the ESC's thick red/black leads, the motor to its three
-output wires (swap any two to reverse). The firmware outputs 0 % (1000 µs)
-from boot, so the ESC arms a second or two after it gets battery power.
+output wires. The firmware sends DShot value 0 (stop) from boot, so the ESC
+detects DShot and arms a second or two after it gets battery power.
 **Take the propeller off while testing.**
 
-Command: `t 0`…`t 100` sets throttle in percent. `d` also sets it to 0 %.
-Pin, frequency and pulse range are `PIN_ESC`, `ESC_PWM_FREQ_HZ`,
-`ESC_PULSE_MIN_US` and `ESC_PULSE_MAX_US` in
-[main/foc_config.h](main/foc_config.h). Set `PIN_ESC` to `-1` to remove the
-feature. If the motor does not reach full speed at 100 %, or starts at a
-higher throttle than expected, calibrate the ESC's throttle range to
-1000–2000 µs (BLHeli_S: with BLHeliSuite, or by powering up at 100 % then
-dropping to 0 % at the beeps).
+#### ESC firmware: telemetry needs Bluejay
+
+Bidirectional DShot (telemetry) needs the
+[Bluejay](https://github.com/bird-sanctuary/bluejay) firmware, which you can
+flash over stock BLHeli_S with
+[esc-configurator](https://esc-configurator.com/), using this board as the
+passthrough (see
+[Flashing the ESC with esc-configurator](#flashing-the-esc-with-esc-configurator-passthrough)).
+The ESC chooses the DShot mode when it powers up, from the signal's idle
+level. **Stock BLHeli_S does not recognise the inverted
+bidirectional signal, so it never arms.** To use stock BLHeli_S (16.5 or
+newer), set `ESC_DSHOT_BIDIR` to `0` in
+[main/foc_config.h](main/foc_config.h). Throttle and spin direction still
+work, but there is no telemetry.
+
+#### Commands
+
+| Command | Effect |
+| --- | --- |
+| `t 0`…`t 100` | Throttle in percent. `t 0` sends DShot 0 (stop, the ESC stays armed). Anything above 0 % maps linearly to DShot 48…2047, so even `t 0.1` spins the motor at the ESC's idle speed. `d` also sets 0 %. |
+| `dir 0` / `dir 1` | Spin direction normal / reversed (DShot commands 7 / 8). Only with throttle at 0. It lasts until the ESC loses power. `dir` alone shows the last one set. |
+| `save` | Stores the ESC's settings (DShot command 12), so the direction survives a power cycle |
+| `edt` | Enables extended telemetry (DShot command 13, Bluejay). Needed once per ESC power-up for temperature, voltage and status. |
+| `tlm` | Prints telemetry once. `tlm 10` prints it five times a second for 10 s; `tlm 0` stops. `p` also shows it. |
+
+Each command is sent 10 times in a row with the telemetry bit set, as the
+ESC requires, and then throttle frames resume.
+
+The telemetry line looks like this:
+
+```text
+tlm      : 8400 eRPM = 1200 rpm, 31 C, 15.25 V, status 0x00  (replies ok 51234, bad 3, none 0)
+```
+
+* rpm = eRPM / `ESC_MOTOR_POLE_PAIRS`. Set it to half the motor's magnet
+  count (7 for the common 14-magnet drone motor).
+* Temperature, voltage and status appear only after `edt`. Bluejay sends them
+  about once a second between the eRPM replies. This ESC has no current
+  sensor, so there is no current reading.
+* `bad` counts replies with a bad checksum or garbled timing; a few are
+  normal. If `none` keeps rising, the ESC isn't replying: it runs stock
+  BLHeli_S, or it wasn't power-cycled after the firmware was flashed.
+
+#### Settings and how it works
+
+Pin, bit rate, frame period, mode and pole pairs are `PIN_ESC`,
+`ESC_DSHOT_KBPS` (150, 300 or 600), `ESC_DSHOT_FRAME_US`, `ESC_DSHOT_BIDIR`
+and `ESC_MOTOR_POLE_PAIRS` in [main/foc_config.h](main/foc_config.h). Set
+`PIN_ESC` to `-1` to remove the feature. DShot is digital, so there is no
+throttle-range calibration.
+
+In bidirectional mode the line idles high and the frame CRC is inverted. The
+pin drives push-pull while the frame goes out. The RMT's transmit-done
+interrupt then turns the output off, so the ESC can drive the wire. About
+30 µs later the ESC replies with 21 bits at 375 kbit/s, GCR-coded. An RMT
+receive channel on the same pin records our frame and the reply. The next
+timer tick decodes the reply: run lengths, then GCR, checksum, then eRPM
+(period = mantissa << exponent µs) or extended telemetry.
+
+#### Flashing the ESC with esc-configurator (passthrough)
+
+The board can stand in for a flight controller, so
+[esc-configurator.com](https://esc-configurator.com/) can read, configure
+and flash the ESC (for example, to install Bluejay) over the same signal
+wire. No extra wiring is needed.
+
+1. Close `idf.py monitor` (or any serial terminal) so the port is free.
+2. Power the ESC from its battery, with signal and ground wired as above.
+   **Take the propeller off.**
+3. In Chrome or Edge (Web Serial), open esc-configurator.com, pick the
+   board's serial port (native USB or the USB-UART bridge, either works) and
+   press **Connect**, then **Read Setup**.
+4. Configure or flash. When you're done, press **Disconnect**.
+
+How it works: when a console port receives an MSP frame (a line starting
+with `$`), the firmware switches that port to binary mode and answers as a
+Betaflight flight controller. Text output and logs are muted, and the
+SimpleFOC Mini driver is disabled. **Read Setup** sends `MSP_SET_PASSTHROUGH`.
+The firmware then stops DShot, hands GPIO22 to UART1 in single-wire
+open-drain mode at 19200 baud, and relays the BLHeli 4-way interface to the
+ESC's bootloader ([main/esc_passthrough.c](main/esc_passthrough.c)). With
+DShot stopped the line idles high, and the ESC drops into its bootloader.
+On **Disconnect**, or 5 s after the app stops sending keep-alives, the
+firmware holds the line low for 100 ms so the ESC leaves its bootloader. It
+then restarts DShot at 0 % and the console returns to text.
+
+Notes:
+
+* Only SiLabs (EFM8) ESCs are supported: BLHeli_S and Bluejay, which covers
+  this one. BLHeli_32/AM32 (ARM) and old Atmel ESCs are not.
+* If **Read Setup** can't find the ESC, unplug the ESC battery, plug it back
+  in and press **Read Setup** again. Seeing the line held high at power-up
+  sends the ESC straight to its bootloader.
+* To test the link without esc-configurator, type `blcheck` in the console.
+  It pauses DShot, connects to the bootloader, reads 16 bytes of the
+  settings area at 0x1A00 and sends a keep-alive. It prints what worked or
+  failed, then resumes DShot. Replug the ESC battery while it runs if it
+  reports no answer.
+* `p` shows the uptime and the reason for the last reset. If the uptime is
+  shorter than expected after esc-configurator connected, opening the serial
+  port reset the board. In that case use the other USB port (native USB or
+  the USB-UART bridge).
+* After flashing, unplug and replug the ESC battery once, so the new firmware
+  starts cleanly and detects (bidirectional) DShot.
+* The app's motor test (sliders) does nothing; use `t` from the console.
+* An MSP session that never enables passthrough ends after 3 s of silence;
+  the next MSP frame starts a new one.
 
 The defaults avoid the C6 strapping pins (GPIO4, 5, 8, 9, 15), the USB pins
 (12, 13) and the UART0 console pins (16, 17). To change pins,
@@ -183,6 +286,7 @@ Then type commands in the monitor, one per line:
 | `e` | Enable the driver. Voltage and speed ramp up from 0. Clears a fault if nFT has recovered. |
 | `d` | Disable immediately (EN low, motor coasts) and set ESC throttle to 0 % |
 | `t 30` | Hobby ESC throttle in percent, 0–100 |
+| `dir 1`, `save`, `edt`, `tlm` | ESC spin direction, save, extended telemetry, telemetry (see [Hobby ESC](#hobby-esc-readytosky-45a-blheli_s--bluejay)) |
 | `v 0.8` | Target phase-voltage amplitude in volts |
 | `i 0.25` | Target current in amps; sets `v = i × R` |
 | `s 10` | Target mechanical speed in rad/s. Negative values reverse. `s 0` holds position (with current flowing). |
