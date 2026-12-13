@@ -17,6 +17,17 @@
 #define PIN_NRT        21  /* SimpleFOC Mini nRT  - reset, active low (opt.) */
 
 /* ---------------------------------------------------------------------------
+ * Hobby ESC output (e.g. ReadyToSky 45A, BLHeli_S). Independent of the
+ * SimpleFOC Mini: standard RC PWM from the LEDC peripheral. Throttle 0 %
+ * = ESC_PULSE_MIN_US, 100 % = ESC_PULSE_MAX_US. The pin outputs 0 % from
+ * boot so the ESC arms. Set PIN_ESC to -1 to remove this feature.
+ * ------------------------------------------------------------------------- */
+#define PIN_ESC        22  /* ESC signal wire (white/yellow)               */
+#define ESC_PWM_FREQ_HZ   50    /* 50 Hz works with every ESC; BLHeli_S takes up to ~490 */
+#define ESC_PULSE_MIN_US  1000  /* 0 % throttle (stop / arm)               */
+#define ESC_PULSE_MAX_US  2000  /* 100 % throttle                          */
+
+/* ---------------------------------------------------------------------------
  * Power stage
  * ------------------------------------------------------------------------- */
 /* Bus voltage on the board's +/- terminals. The board has no voltage sense,

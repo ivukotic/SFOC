@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/mcpwm_prelude.h"
 #include "esp_attr.h"
 #include "esp_check.h"
@@ -251,6 +252,56 @@ static void driver_reset_pulse(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Hobby ESC (RC PWM on LEDC)                                                */
+/* ------------------------------------------------------------------------- */
+#if PIN_ESC >= 0
+#define ESC_DUTY_BITS   14
+#define ESC_LEDC_TIMER  LEDC_TIMER_0
+#define ESC_LEDC_CHAN   LEDC_CHANNEL_0
+
+_Static_assert(ESC_PULSE_MAX_US < 1000000 / ESC_PWM_FREQ_HZ, "ESC pulse longer than period");
+
+static float s_esc_throttle; /* percent, 0..100 */
+
+static uint32_t esc_us_to_duty(uint32_t us)
+{
+    return (uint32_t)(((uint64_t)us * ESC_PWM_FREQ_HZ << ESC_DUTY_BITS) / 1000000u);
+}
+
+static void esc_set_throttle(float pct)
+{
+    pct = clampf(pct, 0.0f, 100.0f);
+    uint32_t us = ESC_PULSE_MIN_US +
+                  (uint32_t)lrintf(pct * (ESC_PULSE_MAX_US - ESC_PULSE_MIN_US) / 100.0f);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, ESC_LEDC_CHAN, esc_us_to_duty(us));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, ESC_LEDC_CHAN);
+    s_esc_throttle = pct;
+}
+
+static esp_err_t esc_init(void)
+{
+    ledc_timer_config_t tcfg = {
+        .speed_mode      = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = ESC_DUTY_BITS,
+        .timer_num       = ESC_LEDC_TIMER,
+        .freq_hz         = ESC_PWM_FREQ_HZ,
+        .clk_cfg         = LEDC_AUTO_CLK,
+    };
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&tcfg), TAG, "esc timer");
+    ledc_channel_config_t ccfg = {
+        .gpio_num   = PIN_ESC,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel    = ESC_LEDC_CHAN,
+        .timer_sel  = ESC_LEDC_TIMER,
+        .duty       = esc_us_to_duty(ESC_PULSE_MIN_US), /* 0 %: lets the ESC arm */
+    };
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&ccfg), TAG, "esc channel");
+    s_esc_throttle = 0.0f;
+    return ESP_OK;
+}
+#endif
+
+/* ------------------------------------------------------------------------- */
 /* Enable / disable                                                          */
 /* ------------------------------------------------------------------------- */
 static void motor_disable(void)
@@ -356,7 +407,7 @@ static void print_help(void)
         "\nCommands (one per line, case-insensitive):\n"
         "  e          enable driver (voltage and speed ramp up from 0)\n"
         "  d          disable driver immediately (outputs Hi-Z, motor coasts)\n"
-        "  v <V>      target phase voltage amplitude [V]\n"
+        "  v <V>     target phase voltage amplitude [V]\n"
         "  i <A>      target phase current; sets v = A * R\n"
         "  s <rad/s>  target mechanical speed (negative = reverse)\n"
         "  l <V>      voltage limit [V] (capped by HARD_MAX_CURRENT_A * R)\n"
@@ -365,7 +416,12 @@ static void print_help(void)
         "  k <V/(rad/s)> speed boost: output V = v + k*|speed| (back-EMF comp.)\n"
         "  u <V>      supply (bus) voltage the board is powered with\n"
         "  p          print status\n"
-        "  h          this help\n\n");
+        "  h          this help\n");
+#if PIN_ESC >= 0
+    printf("  t <%%>      hobby ESC throttle on GPIO%d, 0..100 %% ('d' also sets 0 %%)\n",
+           PIN_ESC);
+#endif
+    printf("\n");
 }
 
 static void print_status(void)
@@ -390,6 +446,13 @@ static void print_status(void)
     printf("PWM      : %d Hz, %d ticks/half-period, %.2f mV/tick, ~%.3f mV with dithering\n",
            PWM_FREQ_HZ, PWM_PEAK_TICKS, step_mv, step_mv / (1 << DITHER_BITS));
     printf("nFT      : %s\n", driver_fault_active() ? "LOW (fault)" : "ok");
+#if PIN_ESC >= 0
+    printf("ESC      : throttle %.1f %% (%u us pulse @ %d Hz on GPIO%d)\n",
+           s_esc_throttle,
+           (unsigned)(ESC_PULSE_MIN_US + lrintf(s_esc_throttle *
+                      (ESC_PULSE_MAX_US - ESC_PULSE_MIN_US) / 100.0f)),
+           ESC_PWM_FREQ_HZ, PIN_ESC);
+#endif
 }
 
 static void handle_line(char *line)
@@ -409,7 +472,12 @@ static void handle_line(char *line)
         return;
     case 'd':
         motor_disable();
+#if PIN_ESC >= 0
+        esc_set_throttle(0.0f);
+        printf("disabled, ESC throttle 0 %%\n");
+#else
         printf("disabled\n");
+#endif
         return;
     case 'p': print_status(); return;
     case 'h': case '?': print_help(); return;
@@ -420,6 +488,17 @@ static void handle_line(char *line)
         printf("? '%s' (h for help)\n", line);
         return;
     }
+
+#if PIN_ESC >= 0
+    if (cmd == 't') {
+        if (val < 0.0f || val > 100.0f) {
+            printf("  throttle must be 0..100 %%, clamped\n");
+        }
+        esc_set_throttle(val);
+        printf("t = %.1f %%\n", s_esc_throttle);
+        return;
+    }
+#endif
 
     portENTER_CRITICAL(&s_lock);
     float vcap = hard_voltage_cap(s_st.vbus);
@@ -531,6 +610,9 @@ void app_main(void)
 
     gpio_init();           /* EN low first: driver stays off during setup */
     ESP_ERROR_CHECK(pwm_init());
+#if PIN_ESC >= 0
+    ESP_ERROR_CHECK(esc_init()); /* outputs 0 % throttle from here on */
+#endif
 
     ESP_LOGI(TAG, "SimpleFOC Mini open loop ready: PWM %d Hz, %d ticks peak",
              PWM_FREQ_HZ, PWM_PEAK_TICKS);

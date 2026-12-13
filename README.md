@@ -86,6 +86,32 @@ Other connections:
 * **ESP32-C6-DevKitC-1:** powered from either USB-C port. Its GND must be
   tied to the SimpleFOC Mini's GND.
 
+### Hobby ESC (ReadyToSky 45A or any RC ESC)
+
+A separate output drives a standard hobby ESC with RC PWM (50 Hz, 1000–2000 µs
+pulse) from the LEDC peripheral. It does not depend on the SimpleFOC Mini;
+either one, or both, can be connected.
+
+| ESC wire | ESP32-C6-DevKitC-1 | Notes |
+| --- | --- | --- |
+| Signal (white/yellow) | GPIO22 | 3.3 V logic is fine for BLHeli_S ESCs |
+| Ground (black/brown) | G | **Required.** Common ground |
+| +5 V BEC (red, if present) | do not connect | Leave it unconnected; the dev board is powered from USB |
+
+The battery goes to the ESC's thick red/black leads, the motor to its three
+output wires (swap any two to reverse). The firmware outputs 0 % (1000 µs)
+from boot, so the ESC arms a second or two after it gets battery power.
+**Take the propeller off while testing.**
+
+Command: `t 0`…`t 100` sets throttle in percent. `d` also sets it to 0 %.
+Pin, frequency and pulse range are `PIN_ESC`, `ESC_PWM_FREQ_HZ`,
+`ESC_PULSE_MIN_US` and `ESC_PULSE_MAX_US` in
+[main/foc_config.h](main/foc_config.h). Set `PIN_ESC` to `-1` to remove the
+feature. If the motor does not reach full speed at 100 %, or starts at a
+higher throttle than expected, calibrate the ESC's throttle range to
+1000–2000 µs (BLHeli_S: with BLHeliSuite, or by powering up at 100 % then
+dropping to 0 % at the beeps).
+
 The defaults avoid the C6 strapping pins (GPIO4, 5, 8, 9, 15), the USB pins
 (12, 13) and the UART0 console pins (16, 17). To change pins,
 edit [main/foc_config.h](main/foc_config.h). Set an optional pin to `-1` if
@@ -155,7 +181,8 @@ Then type commands in the monitor, one per line:
 | Command | Effect |
 | --- | --- |
 | `e` | Enable the driver. Voltage and speed ramp up from 0. Clears a fault if nFT has recovered. |
-| `d` | Disable immediately (EN low, motor coasts) |
+| `d` | Disable immediately (EN low, motor coasts) and set ESC throttle to 0 % |
+| `t 30` | Hobby ESC throttle in percent, 0–100 |
 | `v 0.8` | Target phase-voltage amplitude in volts |
 | `i 0.25` | Target current in amps; sets `v = i × R` |
 | `s 10` | Target mechanical speed in rad/s. Negative values reverse. `s 0` holds position (with current flowing). |

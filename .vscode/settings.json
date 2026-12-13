@@ -29,5 +29,6 @@
         "IDF_TARGET": "esp32c6"
     },
     "idf.flashType": "UART",
-    "idf.port": "COM16"
+    "idf.port": "COM15",
+    "idf.currentSetup": "C:\\esp\\v6.1.1\\esp-idf"
 }
